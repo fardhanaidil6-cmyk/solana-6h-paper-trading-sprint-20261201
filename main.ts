@@ -24,6 +24,9 @@
 //      recent high. Exits are mechanical: a -15% stop, a trailing stop that
 //      arms at +15% and keeps 88% of the peak value, an exit when recent flow
 //      turns net negative or one large sell lands, and a 300-slot time cap.
+//      Two run-level brakes keep the sleeve tiny in effect as well as in size:
+//      it stops after 60 buys, and a realised loss budget of 0.05 SOL switches
+//      it off for the rest of the run.
 //
 // Fees punish churn (95 bps protocol + 30 bps creator on every fill, plus a
 // fixed per-transaction fee), so both sleeves trade as rarely as their rules
@@ -61,11 +64,14 @@ const MOMO_MAX_AGE_SLOTS = 1_200; // only young curves
 const MOMO_MIN_AGE_SLOTS = 10; // not in the very first slots of its life
 const MOMO_RESERVE_FLOOR = 2_200_000_000n; // 2.2 SOL real reserves, so the 1% cap fits the buy
 const FLOW_WINDOW_SLOTS = 150; // entry flow is judged over this trailing window
-const FLOW_MIN_BUYERS = 5; // distinct buyers in the window
-const FLOW_MIN_BUY_SUM = 800_000_000n; // 0.8 SOL of buys in the window
-const FLOW_MIN_NET = 500_000_000n; // 0.5 SOL net inflow in the window
+const FLOW_MIN_BUYERS = 8; // distinct buyers in the window
+const FLOW_MIN_BUY_SUM = 1_500_000_000n; // 1.5 SOL of buys in the window
+const FLOW_MIN_NET = 1_000_000_000n; // 1.0 SOL net inflow in the window
 const FLOW_MAX_SINGLE_BPS = 4_000n; // no single buy above 40% of the window's buys
 const FLOW_NEAR_HIGH_BPS = 9_200n; // price at least 92% of the window high
+const FLOW_MAX_EXTENSION_BPS = 25_000n; // price at most 2.5x the window's first price
+const MOMO_MAX_BUYS = 60; // the sleeve stops opening after this many buys all run
+const MOMO_LOSS_BUDGET = 50_000_000n; // realised momentum losses past 0.05 SOL switch it off
 const STOP_BPS = 8_500n; // exit at 85% of cost (-15%)
 const TRAIL_ARM_BPS = 11_500n; // trailing stop arms at 115% of cost (+15%)
 const TRAIL_KEEP_BPS = 8_800n; // ...and exits at 88% of the peak value
@@ -117,6 +123,10 @@ const sellPending = new Set<string>();
 const probedDone = new Set<string>();
 const probeSkipped = new Set<string>();
 const momoBought = new Set<string>();
+const momoCostBasis = new Map<string, bigint>(); // mint -> SOL spent on the open momentum buy
+let momoBuys = 0; // momentum buys sent this run
+let momoRealisedPnl = 0n; // realised momentum PnL from exit fills, lamports
+let momoOff = false; // loss budget spent: the sleeve stops for the rest of the run
 
 let probeMint: string | null = null; // the coin the probe sleeve is working on
 let probePhase: 'buying' | 'holding' | 'selling' = 'buying';
@@ -157,6 +167,8 @@ interface WindowStats {
   secondHalfBuys: bigint;
   highNum: bigint;
   highDen: bigint;
+  firstNum: bigint;
+  firstDen: bigint;
 }
 
 function windowStats(mint: string, now: number, window: number): WindowStats {
@@ -169,12 +181,18 @@ function windowStats(mint: string, now: number, window: number): WindowStats {
     secondHalfBuys: 0n,
     highNum: 0n,
     highDen: 1n,
+    firstNum: 0n,
+    firstDen: 1n,
   };
   const f = flows.get(mint);
   if (f === undefined) return stats;
   const mid = now - window / 2;
   for (const t of f.trades) {
     if (t.slot <= now - window || t.slot > now) continue;
+    if (t.vToken > 0n && stats.firstNum === 0n) {
+      stats.firstNum = t.vQuote;
+      stats.firstDen = t.vToken;
+    }
     if (t.vToken > 0n && ratioAtLeast(t.vQuote, t.vToken, stats.highNum, stats.highDen)) {
       stats.highNum = t.vQuote;
       stats.highDen = t.vToken;
@@ -282,8 +300,15 @@ await runBot({
       } else if (intent.kind === 'momo') {
         if (intent.side === 'buy' && fill.status === 'filled') {
           openPos.set(intent.mint, { kind: 'momo', fillSlot: fill.slot, peakValue: 0n });
+          momoCostBasis.set(intent.mint, BigInt(fill.quote_lamports));
         } else if (intent.side === 'sell' && fill.status === 'filled') {
           openPos.delete(intent.mint);
+          const basis = momoCostBasis.get(intent.mint);
+          if (basis !== undefined) {
+            momoRealisedPnl += BigInt(fill.quote_lamports) - basis;
+            momoCostBasis.delete(intent.mint);
+            if (momoRealisedPnl <= -MOMO_LOSS_BUDGET) momoOff = true;
+          }
         }
       }
     }
@@ -376,7 +401,7 @@ await runBot({
     }
 
     // -- 8. A new momentum position, only on broad accelerating pressure. ----
-    if (!riskOff) {
+    if (!riskOff && !momoOff && momoBuys < MOMO_MAX_BUYS) {
       let open = 0;
       for (const pos of openPos.values()) if (pos.kind === 'momo') open += 1;
       for (const intent of intents.values()) if (intent.kind === 'momo' && intent.side === 'buy') open += 1;
@@ -409,11 +434,24 @@ await runBot({
           ) {
             continue;
           }
+          // Not a blow-off either: price at most 2.5x the window's first price.
+          if (
+            stats.firstNum > 0n &&
+            !ratioAtLeast(
+              stats.firstNum * FLOW_MAX_EXTENSION_BPS,
+              stats.firstDen,
+              curve.virtual_quote_reserves * 10_000n,
+              curve.virtual_token_reserves,
+            )
+          ) {
+            continue;
+          }
           const cap = state.maxBuyLamports(mint);
           const amount = cap < MOMO_SIZE ? cap : MOMO_SIZE;
           if (amount < MOMO_MIN_BUY) continue;
           if (state.freeCashLamports() < amount + state.txFeeLamports()) break;
           momoBought.add(mint);
+          momoBuys += 1;
           sendBuy(orders, mint, amount, 'momo');
           break; // one new momentum buy per batch at most
         }
