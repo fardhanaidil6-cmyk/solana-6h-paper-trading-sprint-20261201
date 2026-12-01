@@ -25,7 +25,7 @@
 //      arms at +15% and keeps 88% of the peak value, an exit when recent flow
 //      turns net negative or one large sell lands, and a 300-slot time cap.
 //      Two run-level brakes keep the sleeve tiny in effect as well as in size:
-//      it stops after 60 buys, and a realised loss budget of 0.05 SOL switches
+//      it stops after 36 buys, and a realised loss budget of 0.04 SOL switches
 //      it off for the rest of the run.
 //
 // Fees punish churn (95 bps protocol + 30 bps creator on every fill, plus a
@@ -70,8 +70,8 @@ const FLOW_MIN_NET = 1_000_000_000n; // 1.0 SOL net inflow in the window
 const FLOW_MAX_SINGLE_BPS = 4_000n; // no single buy above 40% of the window's buys
 const FLOW_NEAR_HIGH_BPS = 9_200n; // price at least 92% of the window high
 const FLOW_MAX_EXTENSION_BPS = 25_000n; // price at most 2.5x the window's first price
-const MOMO_MAX_BUYS = 60; // the sleeve stops opening after this many buys all run
-const MOMO_LOSS_BUDGET = 50_000_000n; // realised momentum losses past 0.05 SOL switch it off
+const MOMO_MAX_BUYS = 36; // the sleeve stops opening after this many buys all run
+const MOMO_LOSS_BUDGET = 40_000_000n; // realised momentum losses past 0.04 SOL switch it off
 const STOP_BPS = 8_500n; // exit at 85% of cost (-15%)
 const TRAIL_ARM_BPS = 11_500n; // trailing stop arms at 115% of cost (+15%)
 const TRAIL_KEEP_BPS = 8_800n; // ...and exits at 88% of the peak value
